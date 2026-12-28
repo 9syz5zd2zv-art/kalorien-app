@@ -157,7 +157,7 @@ function parseEstimate(text){
     items:(Array.isArray(o.zutaten)?o.zutaten:[]).slice(0,20).map(z=>({n:String(z?.was||'').slice(0,60),g:Math.round(Number(z?.gramm))||0})).filter(z=>z.n),
     note:String(o.annahme||'').slice(0,240)};
 }
-async function askGemini(parts){
+async function askGemini(parts,parse=parseEstimate){
   if(!S.key)throw Error('Es ist noch kein API-Schlüssel eingetragen.');
   if(!navigator.onLine)throw Error('Kein Internet. Dein Text und Foto bleiben hier stehen, versuch es gleich noch mal.');
   let last='';
@@ -173,7 +173,7 @@ async function askGemini(parts){
     if(r.ok){
       const txt=(j.candidates?.[0]?.content?.parts||[]).filter(p=>p.text&&!p.thought).map(p=>p.text).join('');
       if(!txt)throw Error('Gemini hat keine Antwort geliefert. Beschreib das Essen etwas genauer.');
-      return parseEstimate(txt);
+      return parse(txt);
     }
     const msg=j.error?.message||('Fehler '+r.status);
     if(r.status===401||r.status===403||/api key/i.test(msg))throw Error('Google lehnt den API-Schlüssel ab. Prüf ihn in den Einstellungen. ('+msg+')');
@@ -381,7 +381,7 @@ function vEintrag(){
   ${P?`<div class="card"><h2>Per Barcode erkannt</h2><div>${fmt(P.kcal)} kcal, ${kgf(P.p)} g Protein, ${kgf(P.c)} g Kohlenhydrate, ${kgf(P.f)} g Fett</div><div class="small">Pro 100 ${P.unit}. Quelle: Open Food Facts. Vergleich die Werte beim ersten Mal kurz mit der Packung.</div></div>`:''}
   ${cur?`<div class="card"><h2>${edit&&D.res?'Neue Schätzung':'Schätzung'}</h2>${edit&&D.res?values(D.old,D.res):values(cur)}${cur.items?.length?`<div class="mute sep">${cur.items.map(z=>esc(z.n)+(z.g?' '+fmt(z.g)+' '+(z.u==='ml'?'ml':'g'):'')).join(', ')}</div>`:''}${cur.note?`<div class="small">${esc(cur.note)}</div>`:''}</div>`:''}
   <div style="display:grid;gap:8px"><label for="txt">${label}</label>
-  <div style="display:flex;gap:10px;align-items:flex-start"><textarea id="txt" placeholder="${ph}" ${ui.busy?'disabled':''}>${esc(D.text)}</textarea><button class="btn mic ${rec?'rec':''}" data-act="mic" aria-label="${rec?'Diktat beenden':'Diktieren'}" ${ui.busy?'disabled':''}>${I.mic}</button></div>
+  <div style="display:flex;gap:10px;align-items:flex-start"><textarea id="txt" placeholder="${ph}" ${ui.busy?'disabled':''}>${esc(D.text)}</textarea><button class="btn mic ${rec?'rec':''}" data-act="mic" aria-label="${rec?'Diktat beenden':'Diktieren'}" ${ui.busy||D.talking?'disabled':''}>${I.mic}</button></div>
   <div class="small" id="hint" role="status">${esc(D.hint||'')}</div>
   ${P?`<div style="display:flex;gap:8px;flex-wrap:wrap">${[[100,'100 '+P.unit],[P.portion,`Portion (${fmt(P.portion)} ${P.unit})`],[P.pack/2,`Halbe Packung (${fmt(P.pack/2)} ${P.unit})`],[P.pack,`Ganze Packung (${fmt(P.pack)} ${P.unit})`]].filter(([g])=>g>=1).map(([g,n])=>`<button class="chip" data-act="amt" data-g="${g}" ${ui.busy?'disabled':''}>${n}</button>`).join('')}</div>`:''}</div>
   ${msgs()}
@@ -426,22 +426,62 @@ function render(){
   document.getElementById('app').innerHTML=v();
 }
 function go(view){stopRec();ui={...ui,view,error:'',info:'',busy:false};render();scrollTo(0,0)}
-const draft=(day,from)=>({day,from,text:'',said:'',view:'',send:'',old:null,res:null});
+const draft=(day,from)=>({day,from,text:'',said:'',hint:'',talking:null,view:'',send:'',old:null,res:null});
 
-/* ---------- Diktat ---------- */
+/* ---------- Diktat: Ton aufnehmen, Gemini schreibt mit ---------- */
 let rec=null;
-const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-function stopRec(){if(rec){const r=rec;rec=null;try{r.stop()}catch(e){}}}
-function micUI(){const b=document.querySelector('[data-act=mic]'),h=document.getElementById('hint');if(b){b.classList.toggle('rec',!!rec);b.setAttribute('aria-label',rec?'Diktat beenden':'Diktieren')}if(h&&ui.draft)h.textContent=ui.draft.hint||''}
-function startRec(){
-  const D=ui.draft,useKeys=()=>{rec=null;D.hint='Tipp ins Textfeld und nimm das Mikrofon auf deiner Tastatur.';micUI();document.getElementById('txt')?.focus()};
-  if(!SR)return useKeys();
-  const r=new SR(),base=D.text?D.text.trim()+' ':'';
-  r.lang='de-DE';r.interimResults=true;r.continuous=false;
-  r.onresult=e=>{if(ui.draft!==D)return;D.text=base+[...e.results].map(x=>x[0].transcript).join('').trim();const t=document.getElementById('txt');if(t)t.value=D.text};
-  r.onerror=e=>{if(rec!==r)return;if(e.error==='no-speech'){D.hint='Ich habe nichts gehört. Tipp noch mal aufs Mikrofon.'}else if(e.error!=='aborted')useKeys()};
-  r.onend=()=>{if(rec===r){rec=null;if(D.hint==='Ich höre zu …')D.hint='Tipp noch mal aufs Mikrofon, um etwas zu ergänzen.';micUI()}};
-  rec=r;D.hint='Ich höre zu …';try{r.start()}catch(e){return useKeys()}micUI();
+const TALK=`Schreib wörtlich auf Deutsch mit, was in der Aufnahme gesagt wird. Es geht um Essen und Mengen, z. B. "zwei Teelöffel Mayo", "150 Gramm Sojahack". Schreib Mengen als Ziffern. Ergänze nichts und antworte nicht auf das Gesagte.
+Antworte nur mit JSON: {"text":"..."}. Ist keine Sprache zu hören, gib {"text":""} zurück.`;
+const parseTalk=t=>{try{return String(JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1)).text||'').trim().slice(0,600)}catch(e){throw Error('Das Diktat war nicht lesbar. Versuch es bitte noch mal.')}};
+function micUI(){const b=document.querySelector('[data-act=mic]'),h=document.getElementById('hint');if(b){b.classList.toggle('rec',!!rec);b.setAttribute('aria-label',rec?'Diktat beenden':'Diktieren');b.disabled=!!ui.busy||!!ui.draft?.talking}if(h&&ui.draft)h.textContent=ui.draft.hint||''}
+function closeRec(r){clearInterval(r.timer);r.stream?.getTracks().forEach(t=>t.stop());r.ctx?.close().catch(()=>{})}
+function stopRec(){if(!rec)return;const r=rec;rec=null;r.drop=true;try{r.mr?.stop()}catch(e){}closeRec(r)} // verwerfen
+async function startRec(){
+  const D=ui.draft;if(rec||D.talking)return;
+  const r=rec={D,chunks:[]};D.hint='Mikrofon wird gestartet …';micUI();
+  try{
+    r.ctx=new (window.AudioContext||window.webkitAudioContext)();r.ctx.resume?.().catch(()=>{});
+    if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw Error('fehlt');
+    r.stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(rec!==r)return closeRec(r);
+    r.mr=new MediaRecorder(r.stream);r.mr.ondataavailable=e=>{if(e.data.size)r.chunks.push(e.data)};
+    r.done=new Promise(ok=>r.mr.onstop=ok);
+    r.mr.onstop=(ok=>()=>{ok();if(rec===r)finishRec()})(r.mr.onstop);
+    r.mr.start();const t0=Date.now();
+    const tick=()=>{if(rec!==r)return;const s=Math.floor((Date.now()-t0)/1000);D.hint='Ich höre zu … '+s+' s. Tipp noch mal aufs Mikrofon, wenn du fertig bist.';micUI();if(s>=60)finishRec()};
+    r.timer=setInterval(tick,500);tick();
+  }catch(e){
+    const mine=rec===r;closeRec(r);if(!mine)return;rec=null;
+    D.hint=e.name==='NotAllowedError'?'Die App darf das Mikrofon nicht benutzen. Erlaub es oder nimm das Mikrofon auf deiner Tastatur.':'Das Mikrofon lässt sich nicht starten. Tipp ins Textfeld und nimm das Mikrofon auf deiner Tastatur.';micUI();
+  }
+}
+async function toWav(blob,ctx){
+  const raw=await blob.arrayBuffer(),a=await new Promise((ok,no)=>{const p=ctx.decodeAudioData(raw,ok,no);p?.catch?.(no)});
+  const R=16000,o=new OfflineAudioContext(1,Math.max(1,Math.ceil(a.duration*R)),R),n=o.createBufferSource();n.buffer=a;n.connect(o.destination);n.start();
+  const d=(await o.startRendering()).getChannelData(0);let peak=0;for(const x of d)peak=Math.max(peak,Math.abs(x));
+  const v=new DataView(new ArrayBuffer(44+d.length*2)),w=(p,t)=>[...t].forEach((c,i)=>v.setUint8(p+i,c.charCodeAt(0)));
+  w(0,'RIFF');v.setUint32(4,36+d.length*2,true);w(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,R,true);v.setUint32(28,R*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,d.length*2,true);
+  for(let i=0;i<d.length;i++)v.setInt16(44+i*2,Math.max(-1,Math.min(1,d[i]))*32767,true);
+  const u=new Uint8Array(v.buffer);let b='';for(let i=0;i<u.length;i+=32768)b+=String.fromCharCode(...u.subarray(i,i+32768));
+  return{data:btoa(b),peak,sec:a.duration};
+}
+function finishRec(){ // Aufnahme beenden und in Text umwandeln
+  const r=rec;if(!r)return ui.draft?.talking||Promise.resolve();
+  if(!r.mr){stopRec();ui.draft.hint='';micUI();return Promise.resolve()}
+  rec=null;const D=r.D;D.hint='Wird in Text umgewandelt …';
+  D.talking=(async()=>{
+    try{
+      if(r.mr.state!=='inactive')r.mr.stop();await r.done;clearInterval(r.timer);r.stream.getTracks().forEach(t=>t.stop());
+      const w=r.chunks.length?await toWav(new Blob(r.chunks,{type:r.mr.mimeType}),r.ctx):null;
+      if(!w||w.peak<.01||w.sec<.3)throw Error('Ich habe nichts gehört. Läuft gerade ein Anruf oder ein Sprachgespräch? Dann ist das Mikrofon belegt.');
+      const t=await askGemini([{text:TALK},{inlineData:{mimeType:'audio/wav',data:w.data}}],parseTalk);
+      if(!t)throw Error('Ich habe nichts verstanden. Versuch es bitte noch mal.');
+      D.text=[D.text.trim(),t].filter(Boolean).join(' ');D.hint='';
+      const el=document.getElementById('txt');if(el&&ui.draft===D)el.value=D.text;
+    }catch(e){D.hint=e.name==='EncodingError'||e instanceof DOMException?'Die Aufnahme war nicht lesbar. Nimm bitte das Mikrofon auf deiner Tastatur.':e.message}
+    finally{closeRec(r);D.talking=null;if(ui.draft===D)micUI()}
+  })();
+  micUI();return D.talking;
 }
 
 /* ---------- Aktionen ---------- */
@@ -452,14 +492,15 @@ const A={
   go:d=>{if(d.v==='einstellungen'&&!S.backup.pass){S.backup.pass=newPass();save()}go(d.v)},
   theme:d=>{S.theme=d.t;save();applyTheme();document.querySelectorAll('[data-act=theme]').forEach(b=>{const on=b.dataset.t===d.t;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)})},
   day:d=>{ui.day=+d.n;ui.error='';render()},
-  cam:()=>document.getElementById('cam').click(),
-  gal:()=>document.getElementById('gal').click(),
+  cam:()=>{if(rec)finishRec();document.getElementById('cam').click()},
+  gal:()=>{if(rec)finishRec();document.getElementById('gal').click()},
   talk:()=>{ui.draft=draft(today(),'heute');go('eintrag');startRec()},
   late:()=>{ui.draft=draft(dayAgo(ui.day),'verlauf');go('eintrag')},
-  mic:()=>{if(rec){stopRec();ui.draft.hint='';micUI()}else startRec()},
+  mic:()=>{if(rec)finishRec();else startRec()},
   edit:d=>{const e=S.entries.find(x=>x.id===d.id);if(!e)return;ui.draft={...draft(e.day,ui.view),id:e.id,time:e.time,said:e.said||'',view:e.photo||'',send:e.photo||'',old:e,prod:e.prod||null};go('eintrag')},
   estimate:async()=>{
-    const D=ui.draft;stopRec();
+    const D=ui.draft;
+    if(rec||D.talking){const p=finishRec();ui.busy='Wird in Text umgewandelt …';render();await p;if(ui.draft!==D||ui.view!=='eintrag')return;ui.busy=false;if(!D.text.trim())return render()}
     const cur=D.res||D.old,t=D.text.trim();ui.error='';
     if(!t&&(cur||D.prod||!D.send)){ui.error=D.prod?'Schreib kurz dazu, wie viel du gegessen hast.':cur?'Schreib kurz dazu, was nicht stimmt.':'Mach ein Foto oder beschreib kurz dein Essen.';return render()}
     const g=D.prod&&amount(t,D.prod);
@@ -515,10 +556,11 @@ for(const id of ['cam','gal'])document.getElementById(id).addEventListener('chan
   const f=e.target.files[0];e.target.value='';if(!f)return;
   const keep=ui.view==='eintrag'?ui.draft:draft(today(),'heute');
   if(ui.view!=='eintrag'){ui.draft=keep;go('eintrag')}
-  stopRec();ui.error=ui.info='';ui.busy='Foto wird geprüft …';keep.prod=null;keep.lost='';keep.res=null;render();
+  if(rec)finishRec();ui.error=ui.info='';ui.busy='Foto wird geprüft …';keep.prod=null;keep.lost='';keep.res=null;render();
   try{
     keep.send=await shrink(f,1280,.85);keep.view=await shrink(f,480,.7);
     keep.code=await findCode(await shrink(f,2400,.92));
+    if(keep.talking)await keep.talking;
     if(ui.draft===keep&&keep.code){ui.busy='Produkt wird gesucht …';render();await useCode(keep)}
   }catch(x){ui.error=x.message}
   if(ui.draft===keep){ui.busy=false;render();scrollTo(0,0)}
