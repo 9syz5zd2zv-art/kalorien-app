@@ -86,6 +86,13 @@ nav button[aria-current]{color:var(--ink);font-weight:700;border-top-color:var(-
 .leg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--mute)}
 .leg span{display:inline-flex;align-items:center;gap:6px}
 .leg i{width:16px;height:3px;border-radius:2px}
+.switch{flex:none;width:56px;height:34px;padding:3px;border:0;border-radius:17px;background:var(--field);display:flex;align-items:center;position:relative}
+.switch::after{content:"";position:absolute;inset:-8px}
+.switch i{width:28px;height:28px;border-radius:14px;background:#fff}
+.switch[aria-checked=true]{background:#1d7a52;justify-content:flex-end}
+.fld{display:grid;gap:6px}
+.pair{display:flex;align-items:center;gap:10px}.pair input:first-child{flex:1;min-width:0}.pair input:last-child{width:104px;flex:none}
+.four{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 ol{margin:0;padding-left:22px}li{margin:6px 0}
 </style>
 </head>
@@ -234,7 +241,7 @@ const STORE='kalorien-v1', API='https://generativelanguage.googleapis.com/v1beta
 // Reihenfolge = Vorrang. Ist ein Modell weg oder überlastet, kommt das nächste dran.
 const MODELS=['gemini-3-flash-preview','gemini-3.1-flash-lite','gemini-3.8-flash'];
 const PHOTO_DAYS=3, KCAL_PER_KG=7000;
-const blank=()=>({entries:[],weights:[],targets:[],key:'',backup:{url:'',pass:'',last:'',joined:false,error:''},needSeen:'',theme:'auto'});
+const blank=()=>({entries:[],weights:[],targets:[],key:'',backup:{url:'',pass:'',last:'',joined:false,error:''},needSeen:'',theme:'auto',vegan:false,pantry:[]});
 let S=blank();
 try{const raw=localStorage.getItem(STORE);if(raw){const o=JSON.parse(raw);S={...blank(),...o,backup:{...blank().backup,...o.backup}};}}catch(e){}
 function save(){
@@ -291,15 +298,25 @@ Berücksichtige Öl, Soßen und Getränke, wenn sie erkennbar oder genannt sind.
 Antworte nur mit JSON in genau dieser Form:
 {"erkannt":true,"name":"kurzer Name auf Deutsch","zutaten":[{"was":"Zutat","gramm":100}],"kcal":0,"protein":0,"kohlenhydrate":0,"fett":0,"annahme":"ein kurzer Satz, was unsicher ist"}
 Alle Werte gelten für die ganze Mahlzeit, Makros in Gramm. Ist kein Essen oder Getränk zu erkennen und auch keines beschrieben, setze "erkannt" auf false.`;
-function parseEstimate(text){
+function parseEstimate(text,L=[]){
   const a=text.indexOf('{'),b=text.lastIndexOf('}');
   let o;try{o=JSON.parse(text.slice(a,b+1))}catch(e){throw Error('Die Antwort von Gemini war nicht lesbar. Versuch es bitte noch mal.')}
   if(o.erkannt===false)throw Error('Ich konnte kein Essen erkennen. Beschreib kurz, was es ist.');
+  const Z=(Array.isArray(o.zutaten)?o.zutaten:[]).slice(0,30).filter(z=>z&&z.was),pos=v=>v!=null&&v!==''&&isFinite(Number(v))&&Number(v)>=0&&Number(v)<=20000;
+  if(L.length&&Z.length){ // Hinterlegte Produkte rechnet die App selbst, nur der Rest ist geschätzt
+    const items=Z.map(z=>{const P=L[Number(String(z.haushalt||'').replace(/^H/i,''))-1],g=Number(z.gramm);
+      if(P)return pos(z.gramm)&&g<=5000?{n:P.name,g,u:P.unit,h:P.id,k:P.kcal*g/100,p:P.p*g/100,c:P.c*g/100,f:P.f*g/100}:null;
+      return['kcal','protein','kohlenhydrate','fett'].every(k=>pos(z[k]))?{n:String(z.was).slice(0,60),g:Math.round(g)||0,k:+z.kcal,p:+z.protein,c:+z.kohlenhydrate,f:+z.fett}:null});
+    if(!items.includes(null)){const t=k=>Math.round(items.reduce((a,x)=>a+x[k],0));return{name:String(o.name||'Mahlzeit').slice(0,80),kcal:t('k'),p:t('p'),c:t('c'),f:t('f'),items,note:String(o.annahme||'').slice(0,240)}}
+    if(Z.some(z=>z.haushalt))throw Error('Gemini hat unvollständige Werte geliefert. Versuch es bitte noch mal.');
+  }
   const n=k=>{const v=Number(o[k]);if(o[k]==null||!isFinite(v)||v<0||v>20000)throw Error('Gemini hat unvollständige Werte geliefert. Versuch es bitte noch mal.');return Math.round(v)};
   return{name:String(o.name||'Mahlzeit').slice(0,80),kcal:n('kcal'),p:n('protein'),c:n('kohlenhydrate'),f:n('fett'),
     items:(Array.isArray(o.zutaten)?o.zutaten:[]).slice(0,20).map(z=>({n:String(z?.was||'').slice(0,60),g:Math.round(Number(z?.gramm))||0})).filter(z=>z.n),
     note:String(o.annahme||'').slice(0,240)};
 }
+const VEGAN='Die Person ernährt sich rein vegan. Geh bei allem auf dem Foto und in der Beschreibung von der pflanzlichen Variante aus (Hack ist zum Beispiel Sojahack, Milch ein Pflanzendrink, Käse, Joghurt und Mayo sind vegan), außer die Person sagt ausdrücklich etwas anderes. Aufgedruckte oder angegebene Nährwerte gelten unverändert.';
+const basis=()=>[{text:PROMPT},...(S.vegan?[{text:VEGAN}]:[])];
 async function askGemini(parts,parse=parseEstimate){
   if(!S.key)throw Error('Es ist noch kein API-Schlüssel eingetragen.');
   if(!navigator.onLine)throw Error('Kein Internet. Dein Text und Foto bleiben hier stehen, versuch es gleich noch mal.');
@@ -362,24 +379,60 @@ async function lookup(code){
   const ml=[p.product_quantity_unit,p.serving_quantity_unit].some(u=>/^(ml|cl|l)$/i.test(u||''));
   return{code,name,kcal,p:P,c:C,f:F,unit:ml?'ml':'g',portion:num(p.serving_quantity)||0,pack:num(p.product_quantity)||0};
 }
-// Versteht "30", "30 g", "0,5 l", "halbe Packung", "2 Portionen". Alles andere rechnet Gemini.
+// Versteht "30", "30 g", "0,5 l", "halbe Packung", "2 Portionen" und eigene Maße wie "3 Scoops". Alles andere rechnet Gemini.
+const NUMS={ein:1,eine:1,einen:1,einem:1,einer:1,eins:1,die:1,der:1,das:1,ganze:1,'die ganze':1,'eine ganze':1,halbe:.5,halber:.5,halben:.5,'eine halbe':.5,'ein halber':.5,'einen halben':.5,'die halbe':.5,'ein halbes':.5,'½':.5,'1/2':.5,'¼':.25,'1/4':.25,'¾':.75,'3/4':.75,anderthalb:1.5,eineinhalb:1.5,'1 1/2':1.5,'1½':1.5,zwei:2,zweieinhalb:2.5,drei:3,vier:4,'fünf':5,sechs:6,sieben:7,acht:8,neun:9,zehn:10};
+const zahlOf=t=>NUMS[t]??(/^\d+(?:[.,]\d+)?$/.test(t)?parseFloat(t.replace(',','.')):null);
+const SYN={teeloffel:'tl',essloffel:'el',messloffel:'scoop',scheiben:'scheibe'};
+const normU=t=>{const x=t.toLowerCase().replace(/ä/g,'a').replace(/ö/g,'o').replace(/ü/g,'u').replace(/ß/g,'ss').replace(/\./g,'').trim();return SYN[x]||SYN[x.replace(/n$/,'')]||x};
+const END=['','s','n','en','e','er'];
+const gleich=(a,b)=>{a=normU(a);b=normU(b);return END.some(x=>a===b+x||b===a+x)};
 function amount(text,P){
-  const t=text.toLowerCase().trim().replace(/[.!]+$/,'').replace(/^(etwa|ca\.?|ungefähr|circa)\s+/,'');
-  const W={'ein':1,'eine':1,'einen':1,'die':1,'ganze':1,'die ganze':1,'eine ganze':1,'halbe':.5,'eine halbe':.5,'die halbe':.5,'zwei':2,'drei':3,'vier':4,'½':.5,'1/2':.5,'¼':.25,'1/4':.25,'¾':.75,'3/4':.75};
+  const t=text.toLowerCase().trim().replace(/[.!]+$/,'').replace(/^(etwa|ca\.?|ungefähr|circa|nur|von|mit)\s+/,'');
   let m=t.match(/^(\d+(?:[.,]\d+)?)\s*(g|gr|gramm|ml|milliliter|kg|kilo|l|liter)?$/);
   if(m)return parseFloat(m[1].replace(',','.'))*(/^(kg|kilo|l|liter)$/.test(m[2]||'')?1000:1)||null;
-  m=t.match(/^(.*?)\s*(packung|packungen|pack|flasche|dose|becher|tafel|portion|portionen)$/);if(!m)return null;
-  const n=m[1]===''?1:W[m[1]]??(/^\d+(?:[.,]\d+)?$/.test(m[1])?parseFloat(m[1].replace(',','.')):null),base=/^portion/.test(m[2])?P.portion:P.pack;
-  return n&&base?n*base:null;
+  m=t.match(/^(.*?)\s*([^\s\d.,½¼¾]+\.?)$/u);if(!m)return null;
+  const n=m[1]===''?1:zahlOf(m[1]);if(!n)return null;
+  const own=(P.units||[]).find(u=>gleich(m[2],u.n));if(own)return n*own.g;
+  const base=/^portion/.test(m[2])?P.portion:/^(packung|packungen|pack|flasche|dose|becher|tafel)$/.test(m[2])?P.pack:0;
+  return base?n*base:null;
 }
-const calc=(P,g)=>({name:P.name,kcal:Math.round(P.kcal*g/100),p:Math.round(P.p*g/100),c:Math.round(P.c*g/100),f:Math.round(P.f*g/100),items:[{n:'Menge',g:Math.round(g),u:P.unit}],note:''});
-const prodText=P=>`Das Produkt wurde per Barcode erkannt: ${P.name}. Pro 100 ${P.unit}: ${P.kcal} kcal, ${P.p} g Protein, ${P.c} g Kohlenhydrate, ${P.f} g Fett.${P.portion?` Portion: ${P.portion} ${P.unit}.`:''}${P.pack?` Packung: ${P.pack} ${P.unit}.`:''} Rechne für dieses Produkt genau mit diesen Werten und schätze nur die Menge und weitere genannte Zutaten.`;
+const calc=(P,g)=>({name:P.pantry?aliases(P)[0]:P.name,kcal:Math.round(P.kcal*g/100),p:Math.round(P.p*g/100),c:Math.round(P.c*g/100),f:Math.round(P.f*g/100),items:P.pantry?[{n:P.name,g:Math.round(g*10)/10,u:P.unit,h:P.id,k:P.kcal*g/100,p:P.p*g/100,c:P.c*g/100,f:P.f*g/100}]:[{n:'Menge',g:Math.round(g),u:P.unit}],note:''});
+const prodText=P=>P.pantry?`Es geht um das hinterlegte Produkt ${P.name}. Mengenangaben ohne anderes Lebensmittel beziehen sich darauf.`:`Das Produkt wurde per Barcode erkannt: ${P.name}. Pro 100 ${P.unit}: ${P.kcal} kcal, ${P.p} g Protein, ${P.c} g Kohlenhydrate, ${P.f} g Fett.${P.portion?` Portion: ${P.portion} ${P.unit}.`:''}${P.pack?` Packung: ${P.pack} ${P.unit}.`:''} Rechne für dieses Produkt genau mit diesen Werten und schätze nur die Menge und weitere genannte Zutaten.`;
+/* ---------- Mein Haushalt ---------- */
+const aliases=P=>{const l=String(P.alias||'').split(',').map(x=>x.trim()).filter(Boolean);return l.length?l:[P.name]};
+const asProd=P=>({...P,units:P.units.map(u=>({...u})),pantry:true});
+const unitText=P=>P.units.map(u=>`1 ${u.n} = ${kgf(u.g)} ${P.unit}`).join(', ');
+const pantryText=L=>`Die Person hat diese Produkte zu Hause hinterlegt:
+${L.map((P,i)=>`H${i+1}: ${P.name}, genannt "${aliases(P).join('" oder "')}". Pro 100 ${P.unit}: ${P.kcal} kcal, ${P.p} g Protein, ${P.c} g Kohlenhydrate, ${P.f} g Fett.${P.units.length?' Maße: '+unitText(P)+'.':''}${P.usual?` Übliche Menge: ${P.usual}.`:''}`).join('\n')}
+Nennt die Person eins davon, nimm genau dieses Produkt, auch bei leicht anderer Schreibweise. Nicht genannte Produkte nimmst du nicht. Rechne die Menge mit den Maßen in Gramm oder Milliliter um. Ohne Mengenangabe nimm die übliche Menge, sonst schätze sie.
+Führe jede Zutat einzeln auf, auch die übrigen. Jeder Eintrag in "zutaten" hat jetzt diese Form:
+{"was":"Zutat","gramm":100,"haushalt":"H1","kcal":0,"protein":0,"kohlenhydrate":0,"fett":0}
+"haushalt" ist die Nummer des hinterlegten Produkts, sonst null. Die Nährwerte gelten für die Menge dieser Zutat. Die übrigen Felder der Antwort bleiben wie beschrieben.`;
+const oldItems=(items,L)=>(items||[]).map(z=>z.k==null?z:{was:z.n,gramm:z.g,haushalt:L.some(P=>P.id===z.h)?'H'+(L.findIndex(P=>P.id===z.h)+1):null,kcal:Math.round(z.k),protein:Math.round(z.p),kohlenhydrate:Math.round(z.c),fett:Math.round(z.f)});
+// "Ein Shake, 3 Scoops": genau ein hinterlegtes Produkt und sonst nur eine Menge. Dann rechnet die App ohne Internet.
+function fromPantry(text){
+  const re=a=>new RegExp('(^|[^\\p{L}\\d])'+a.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?:s|n|en|e|er)?(?=$|[^\\p{L}\\d])','iu');
+  const hits=S.pantry.flatMap(P=>[...aliases(P),P.name].map(a=>({P,a,m:text.match(re(a))}))).filter(x=>x.m).sort((x,y)=>y.a.length-x.a.length);
+  if(!hits.length)return null;
+  const {P,m}=hits[0],i=m.index+m[1].length,j=m.index+m[0].length;
+  const clean=t=>{let x=t.trim().toLowerCase(),y;do{y=x;x=x.replace(/^[\s,.;:!()-]+|[\s,;:!()-]+$|\.$/g,'').replace(/^(mit|von|vom|und|à|je|mein|meine|meinen|heute|noch)(\s+|$)/,'').replace(/(^|\s+)(mit|von|vom|und|mein|meine|meinen|meinem)$/,'')}while(x!==y);return x};
+  const v=clean(text.slice(0,i)),h=clean(text.slice(j)),bare=t=>zahlOf(t)!=null;
+  if(S.pantry.some(Q=>Q!==P&&aliases(Q).some(a=>re(a).test(' '+v+' ')||re(a).test(' '+h+' '))))return null;
+  let how='',g=null;
+  if(h&&(!v||zahlOf(v)===1)){if(bare(h))return null;g=amount(h,P);how=h}
+  else if(!h&&v&&!bare(v)){g=amount(v,P);how=v}
+  else if(!h){const n=v?zahlOf(v):1,u=P.usual&&amount(P.usual,P);if(!u)return n===1?{P,g:null}:null;g=n*u;how=(n===1?'':kgf(n)+' mal ')+P.usual}
+  return g&&g<=5000?{P,g,how}:null;
+}
+const howText=(P,how,g)=>/^\d+([.,]\d+)?\s*(g|gr|gramm|ml)?$/i.test(how)?`${kgf(g)} ${P.unit}`:`${how.replace(/(^|\s)(\p{Ll})(?=\p{L}*$)/u,(m,a,b)=>a+b.toUpperCase())} = ${kgf(g)} ${P.unit}`;
+
 async function useCode(D){ // liefert true, wenn das Foto als Barcode behandelt wurde
   D.lost='';D.prod=null;
-  let P;try{P=await lookup(D.code)}catch(e){D.lost='net';ui.error=e.message;return}
+  const own=S.pantry.find(x=>x.code&&x.code===D.code);
+  let P;try{P=own?asProd(own):await lookup(D.code)}catch(e){D.lost='net';ui.error=e.message;return}
   if(!P||P.bad){D.lost='none';D.view=D.send='';ui.info=(P?`„${P.name}“ hat in der Datenbank keine vollständigen Nährwerte.`:'Den Barcode habe ich erkannt, aber das Produkt steht nicht in der Datenbank.')+' Fotografier die Nährwerttabelle und schreib dazu, wie viel du gegessen hast.';return}
   D.prod=P;const g=amount(D.text,P);
-  if(g&&g<=5000){D.res=calc(P,g);D.said=D.text;D.text=''}
+  if(g&&g<=5000){D.res=calc(P,g);D.how=howText(P,D.text.trim(),g);D.said=D.text;D.text=''}
 }
 
 /* ---------- Sicherung in Google Drive über ein eigenes Apps Script ---------- */
@@ -408,7 +461,7 @@ async function drive(body){
   const j=await r.json();if(!j.ok)throw Error(j.error||'Unbekannter Fehler');return j;
 }
 const status=()=>{const d=today(),l=mealsOn(d),t=sum(l);return{day:d,meals:l.length,kcal:t.kcal,target:targetOn(d),p:t.p,c:t.c,f:t.f,lo:protein(d).lo}};
-const slim=()=>JSON.stringify({status:status(),entries:S.entries.map(({photo,...e})=>e),weights:S.weights,targets:S.targets});
+const slim=()=>JSON.stringify({status:status(),entries:S.entries.map(({photo,...e})=>e),weights:S.weights,targets:S.targets,pantry:S.pantry,vegan:S.vegan});
 let backing=false,again=false;
 const sync=()=>{if(!S.backup.url)return;S.backup.dirty=true;save();backup(true)};
 async function backup(force){
@@ -421,18 +474,20 @@ async function backup(force){
       if(j.data){const o=JSON.parse(j.data),ids=new Set(S.entries.map(e=>e.id));
         (o.entries||[]).forEach(e=>{if(!ids.has(e.id))S.entries.push(e)});
         for(const k of ['weights','targets'])(o[k]||[]).forEach(x=>{if(!S[k].some(y=>y.day===x.day)){S[k].push(x)}}),S[k].sort((p,q)=>p.day<q.day?-1:1);}
+      if(j.data){const o=JSON.parse(j.data);(o.pantry||[]).forEach(P=>{if(!S.pantry.some(x=>x.id===P.id||(P.code&&x.code===P.code)))S.pantry.push(P)});S.vegan=S.vegan||!!o.vegan}
       b.joined=true;
     }
-    if(S.entries.length||S.weights.length)await drive({action:'save',data:slim()});
+    if(S.entries.length||S.weights.length||S.pantry.length)await drive({action:'save',data:slim()});
     b.last=today();b.error='';b.dirty=false;
   }catch(e){b.error='Die Sicherung hat nicht geklappt: '+e.message}
-  backing=false;if(again){b.dirty=true;save();return backup(true)}save();if(ui.view!=='eintrag'&&!document.activeElement?.matches('input,textarea'))render();
+  backing=false;if(again){b.dirty=true;save();return backup(true)}save();if(!['eintrag','produkt'].includes(ui.view)&&!document.activeElement?.matches('input,textarea'))render();
 }
 
 /* ---------- Oberfläche ---------- */
 let ui={tab:'tage',range:28,view:'heute',day:1,draft:null,error:'',info:'',busy:false};
 const I={
  cam:'<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h4l2-3h6l2 3h4v11H3z"/><circle cx="12" cy="13" r="3.5"/></svg>',
+ bar:'<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6v12M8 6v12M11 6v12M15 6v12M20 6v12"/></svg>',
  gal:'<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 18l5-5 3 3 4-5 5 6"/></svg>',
  mic:'<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
  back:'<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>',
@@ -552,16 +607,16 @@ function vEintrag(){
   const D=ui.draft,edit=!!D.id,cur=D.res||D.old,photo=D.view;
   const P=D.prod;
   const label=P?(cur?'Andere Menge?':'Wie viel hast du gegessen?'):D.old||D.res?'Was stimmt nicht?':photo?'Was ist drauf?':'Was hast du gegessen?';
-  const ph=P?'Zum Beispiel: 30 g, halbe Packung oder 2 Esslöffel':D.old||D.res?'Zum Beispiel: Es waren nur 100 g Nudeln.':'Zum Beispiel: Wrap mit veganem Sojahack und 2 TL Mayo.';
+  const ph=P?(P.pantry&&P.units[0]?`Zum Beispiel: 1 ${esc(P.units[0].n)} oder 30 ${P.unit}`:'Zum Beispiel: 30 g, halbe Packung oder 2 Esslöffel'):D.old||D.res?'Zum Beispiel: Es waren nur 100 g Nudeln.':'Zum Beispiel: Wrap mit veganem Sojahack und 2 TL Mayo.';
   return `<main>${back(D.from,D.from==='heute'?'Heute':'Verlauf')}
   <div><h1 style="font-size:28px">${esc(cur?cur.name:P?P.name:D.day===today()?'Neues Essen':'Essen nachtragen')}</h1><div class="mute">${longDay(D.day)}${edit?', '+esc(D.time)+' Uhr':''}</div></div>
   ${photo&&!P?`<img class="photo" src="${esc(photo)}" alt="Foto der Mahlzeit">`:''}
-  ${P?`<div class="card"><h2>Per Barcode erkannt</h2><div>${fmt(P.kcal)} kcal, ${kgf(P.p)} g Protein, ${kgf(P.c)} g Kohlenhydrate, ${kgf(P.f)} g Fett</div><div class="small">Pro 100 ${P.unit}. Quelle: Open Food Facts. Vergleich die Werte beim ersten Mal kurz mit der Packung.</div></div>`:''}
-  ${cur?`<div class="card"><h2>${edit&&D.res?'Neue Schätzung':'Schätzung'}</h2>${edit&&D.res?values(D.old,D.res):values(cur)}${cur.items?.length?`<div class="mute sep">${cur.items.map(z=>esc(z.n)+(z.g?' '+fmt(z.g)+' '+(z.u==='ml'?'ml':'g'):'')).join(', ')}</div>`:''}${cur.note?`<div class="small">${esc(cur.note)}</div>`:''}</div>`:''}
+  ${P?.pantry?`${D.said&&D.res&&!edit?`<div class="card" style="gap:2px"><div class="small">Du hast gesagt</div><div style="font-size:18px;font-weight:600">„${esc(D.said)}“</div></div>`:''}<div class="card"><h2>Aus deinem Haushalt</h2><div>${esc(P.name)}${D.res&&D.how?', '+esc(D.how):''}</div><div class="small">Pro 100 ${P.unit}: ${fmt(P.kcal)} kcal, ${kgf(P.p)} g Protein, ${kgf(P.c)} g Kohlenhydrate, ${kgf(P.f)} g Fett</div></div>`:P?`<div class="card"><h2>Per Barcode erkannt</h2><div>${fmt(P.kcal)} kcal, ${kgf(P.p)} g Protein, ${kgf(P.c)} g Kohlenhydrate, ${kgf(P.f)} g Fett</div><div class="small">Pro 100 ${P.unit}. Quelle: Open Food Facts. Vergleich die Werte beim ersten Mal kurz mit der Packung.</div></div>`:''}
+  ${cur?`<div class="card"><h2>${P?'Nährwerte':edit&&D.res?'Neue Schätzung':'Schätzung'}</h2>${edit&&D.res?values(D.old,D.res):values(cur)}${cur.items?.length&&!P?.pantry?`<div class="mute sep">${cur.items.map(z=>esc(z.n)+(z.g?' '+kgf(z.g)+' '+(z.u==='ml'?'ml':'g'):'')).join(', ')}</div>`:''}${!P&&cur.items?.some(z=>z.h)?`<div class="small">Mit den Werten aus deinem Haushalt: ${esc(cur.items.filter(z=>z.h).map(z=>z.n).join(', '))}</div>`:''}${cur.note?`<div class="small">${esc(cur.note)}</div>`:''}</div>`:''}
   <div style="display:grid;gap:8px"><label for="txt">${label}</label>
   <div style="display:flex;gap:10px;align-items:flex-start"><textarea id="txt" placeholder="${ph}" ${ui.busy?'disabled':''}>${esc(D.text)}</textarea><button class="btn mic ${rec?'rec':''}" data-act="mic" aria-label="${rec?'Diktat beenden':'Diktieren'}" ${ui.busy||D.talking?'disabled':''}>${I.mic}</button></div>
   <div class="small" id="hint" role="status">${esc(D.hint||'')}</div>
-  ${P?`<div style="display:flex;gap:8px;flex-wrap:wrap">${[[100,'100 '+P.unit],[P.portion,`Portion (${fmt(P.portion)} ${P.unit})`],[P.pack/2,`Halbe Packung (${fmt(P.pack/2)} ${P.unit})`],[P.pack,`Ganze Packung (${fmt(P.pack)} ${P.unit})`]].filter(([g])=>g>=1).map(([g,n])=>`<button class="chip" data-act="amt" data-g="${g}" ${ui.busy?'disabled':''}>${n}</button>`).join('')}</div>`:''}</div>
+  ${P?`<div style="display:flex;gap:8px;flex-wrap:wrap">${[[P.usual?amount(P.usual,P):0,P.usual,P.usual],...(P.units||[]).map(u=>[u.g,'1 '+u.n,'1 '+u.n]),[100,'100 '+P.unit],[P.portion,`Portion (${fmt(P.portion)} ${P.unit})`],[P.pack/2,`Halbe Packung (${fmt(P.pack/2)} ${P.unit})`],[P.pack,`Ganze Packung (${fmt(P.pack)} ${P.unit})`]].filter(([g])=>g>=1).map(([g,n,w])=>`<button class="chip" data-act="amt" data-g="${g}" data-w="${esc(w||'')}" ${ui.busy?'disabled':''}>${esc(n)}</button>`).join('')}</div>`:''}</div>
   ${msgs()}
   ${D.lost==='net'?'<button class="btn main" data-act="again">Barcode noch mal nachschlagen</button>':''}
   ${!photo&&!edit&&!P?`<div style="display:flex;gap:8px"><button class="btn" data-act="cam">${I.cam}Foto oder Barcode</button><button class="btn mic" data-act="gal" aria-label="Foto aus der Galerie wählen">${I.gal}</button></div>`:''}
@@ -581,6 +636,8 @@ function vGewicht(){
 function vEinst(){
   const b=S.backup;
   return `<main>${back('heute','Heute')}<h1>Einstellungen</h1>${msgs()}
+  <div class="card"><h2>Ernährung</h2><div class="row" style="gap:16px"><div id="vl"><strong style="font-weight:600">Immer vegan</strong><div class="small">Alles auf deinen Fotos und in deinen Beschreibungen gilt als vegan, außer du sagst etwas anderes.</div></div><button class="switch" role="switch" aria-checked="${S.vegan}" aria-label="Immer vegan" data-act="vegan"><i></i></button></div>
+  <button class="meal sep" style="border-bottom:0;padding-bottom:0" data-act="go" data-v="haushalt"><span class="t"><strong>Mein Haushalt</strong><span class="small">${S.pantry.length?S.pantry.length+(S.pantry.length===1?' Produkt, das':' Produkte, die')+' die App kennt':'Produkte hinterlegen, die du oft isst'}</span></span>${I.go}</button></div>
   <div class="card"><h2>Darstellung</h2><div style="display:flex;gap:8px">${[['auto','Automatisch'],['light','Hell'],['dark','Dunkel']].map(([k,n])=>`<button class="chip ${S.theme===k?'on':''}" style="flex:1 1 auto;padding:0 10px" data-act="theme" data-t="${k}" aria-pressed="${S.theme===k}">${n}</button>`).join('')}</div></div>
   <div class="card"><div style="display:grid;gap:8px"><label for="key">Gemini-Schlüssel</label><input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(S.key)}"></div><p class="mute">Bleibt nur auf diesem Handy und kommt nicht in die Sicherung.</p><button class="btn main" data-act="saveKey" ${ui.busy?'disabled':''}>${ui.busy?'Wird geprüft …':'Speichern und prüfen'}</button></div>
   <div class="card"><h2>Sicherung in Google Drive</h2>
@@ -599,8 +656,79 @@ function vEinst(){
   <ol><li>Die kostenlose App „Scriptable“ aus dem App Store laden.</li><li>Hier auf „Widget-Skript kopieren“ tippen.</li><li>In Scriptable auf das Plus tippen, einfügen und das Skript „Kalorien“ nennen. Hast du es schon, öffne es, lösch den alten Inhalt und füg den neuen ein. Einmal abspielen.</li><li>Home-Bildschirm oder Sperrbildschirm lange drücken und ein Widget von „Scriptable“ hinzufügen: auf dem Home-Bildschirm das breite oder kleine, auf dem Sperrbildschirm das rechteckige.</li><li>Das Widget bearbeiten und als Skript „Kalorien“ einstellen.</li></ol>
   <button class="btn" data-act="copyWidget">Widget-Skript kopieren</button>`:'<p class="mute">Das Widget liest die Sicherung. Richte sie zuerst ein, dann erscheint hier die Anleitung.</p>'}</div></main>`;
 }
+const de=v=>v===''||v==null?'':String(v).replace('.',',');
+function vHaushalt(){
+  const l=[...S.pantry].sort((a,b)=>a.name.localeCompare(b.name,'de'));
+  return `<main>${back('einstellungen','Einstellungen')}<div><h1>Mein Haushalt</h1><div class="mute">Nennst du eins davon, nimmt die App genau dieses Produkt.</div></div>${msgs()}
+  <div>${l.length?l.map(P=>`<button class="meal" data-act="openP" data-id="${esc(P.id)}"><span class="t"><strong>${esc(P.name)}</strong><span class="small">„${esc(aliases(P)[0])}“</span></span><span class="small" style="text-align:right;max-width:45%">${P.units[0]?`1 ${esc(P.units[0].n)} = ${kgf(P.units[0].g)} ${P.unit}`:''}</span>${I.go}</button>`).join(''):'<p class="mute">Noch leer. Scann zum Beispiel dein Proteinpulver.</p>'}</div>
+  <div style="flex:1"></div>
+  <div style="display:flex;gap:8px"><button class="btn main" data-act="cam" ${ui.busy?'disabled':''}>${ui.busy||I.bar+'Barcode scannen'}</button><button class="btn mic" data-act="gal" aria-label="Foto aus der Galerie wählen" ${ui.busy?'disabled':''}>${I.gal}</button></div>
+  <button class="btn" data-act="newP" ${ui.busy?'disabled':''}>Ohne Barcode anlegen</button></main>`;
+}
+function vProdukt(){
+  const d=ui.pd,b=ui.busy?'disabled':'',inp=(k,l,m)=>`<div class="fld"><label for="f-${k}">${l}</label><input id="f-${k}" data-f="${k}" type="text" ${m?`inputmode="decimal"`:''} autocomplete="off" value="${esc(d[k])}"></div>`;
+  return `<main>${back('haushalt','Mein Haushalt')}<div><h1 style="font-size:28px;overflow-wrap:anywhere">${esc(d.id?d.name:d.name||'Neues Produkt')}</h1>${d.src?`<div class="mute">${d.src}</div>`:''}</div>${msgs()}
+  ${d.open?`${inp('name','Name')}<div style="display:flex;gap:8px"><button class="btn" data-act="cam" ${b}>${ui.busy||I.cam+'Nährwerttabelle fotografieren'}</button><button class="btn mic" style="min-height:56px" data-act="gal" aria-label="Foto aus der Galerie wählen" ${b}>${I.gal}</button></div>
+  <div class="card"><div class="row"><h2>Nährwerte pro 100 ${d.unit}</h2><div style="display:flex;gap:6px">${['g','ml'].map(u=>`<button class="chip ${d.unit===u?'on':''}" style="min-height:44px" data-act="unitP" data-u="${u}" aria-pressed="${d.unit===u}">${u}</button>`).join('')}</div></div><div class="four">${inp('kcal','Kalorien',1)}${inp('p','Protein',1)}${inp('c','Kohlenhydrate',1)}${inp('f','Fett',1)}</div></div>`
+  :`<div class="card" style="gap:4px"><div><strong>Pro 100 ${d.unit}:</strong> ${esc(d.kcal)} kcal, ${esc(d.p)} g Protein, ${esc(d.c)} g Kohlenhydrate, ${esc(d.f)} g Fett</div><button class="link" style="padding:8px 0 0" data-act="openVals">Name oder Werte ändern</button></div>`}
+  <div class="fld"><label for="f-alias">So nenne ich es</label><input id="f-alias" data-f="alias" type="text" autocomplete="off" placeholder="Zum Beispiel: Shake, Proteinshake" value="${esc(d.alias)}"><span class="small">Mehrere Namen mit Komma trennen.</span></div>
+  <div class="fld" role="group" aria-label="Meine Maße"><label for="f-n0">Meine Maße</label>${d.units.map((u,i)=>`<div class="pair"><input id="f-n${i}" data-f="n${i}" type="text" autocomplete="off" aria-label="Maß ${i+1}" placeholder="1 Scoop" value="${esc(u.n)}"><span>=</span><input data-f="g${i}" type="text" inputmode="decimal" autocomplete="off" aria-label="Menge in ${d.unit} für Maß ${i+1}" placeholder="10 ${d.unit}" value="${esc(u.g)}"></div>`).join('')}<div><button class="link" data-act="addU">Weiteres Maß hinzufügen</button></div></div>
+  <div class="fld"><label for="f-usual">Übliche Menge</label><input id="f-usual" data-f="usual" type="text" autocomplete="off" placeholder="Zum Beispiel: 3 Scoops oder 30 ${d.unit}" value="${esc(d.usual)}"><span class="small">Gilt, wenn du keine Menge sagst.</span></div>
+  <button class="btn main" data-act="saveP" ${b}>Speichern</button>
+  ${d.id?`<button class="link del" style="justify-content:center" data-act="delP">${d.sure?'Wirklich löschen? Noch mal tippen':'Aus dem Haushalt löschen'}</button>`:''}</main>`;
+}
+const newPd=o=>({id:'',code:'',name:'',alias:'',kcal:'',p:'',c:'',f:'',unit:'g',units:[{n:'',g:''}],usual:'',portion:0,pack:0,open:true,src:'',...o});
+const pdOf=P=>newPd({...P,kcal:de(P.kcal),p:de(P.p),c:de(P.c),f:de(P.f),units:P.units.length?P.units.map(u=>({n:'1 '+u.n,g:de(u.g)})):[{n:'',g:''}],open:false,src:P.code?'Per Barcode erkannt':''});
+const LABEL=`Lies die Nährwerttabelle auf dem Foto einer Lebensmittelpackung ab. Übernimm nur, was dort steht, und schätze nichts.
+Antworte nur mit JSON: {"erkannt":true,"name":"Produktname oder leer","einheit":"g","kcal":0,"protein":0,"kohlenhydrate":0,"fett":0}
+Alle Werte gelten pro 100 g oder pro 100 ml, "einheit" ist entsprechend "g" oder "ml". Stehen nur Werte pro Portion da, rechne sie auf 100 um. Ist keine Nährwerttabelle lesbar, setze "erkannt" auf false.`;
+function parseLabel(t){
+  let o;try{o=JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1))}catch(e){throw Error('Die Antwort von Gemini war nicht lesbar. Versuch es bitte noch mal.')}
+  const v=['kcal','protein','kohlenhydrate','fett'].map(k=>o[k]==null||o[k]===''?NaN:Number(o[k]));
+  if(o.erkannt===false||v.some(x=>!isFinite(x)||x<0))throw Error('Ich konnte die Nährwerttabelle nicht lesen. Fotografier sie näher und gerade, oder trag die Werte von Hand ein.');
+  return{name:String(o.name||'').slice(0,80),unit:o.einheit==='ml'?'ml':'g',kcal:de(v[0]),p:de(v[1]),c:de(v[2]),f:de(v[3])};
+}
+async function pantryPhoto(f){ // Barcode zuerst, sonst als Nährwerttabelle lesen
+  const from=ui.view,d=from==='produkt'?ui.pd:null,tok=ui.tok={};
+  const still=()=>ui.tok===tok&&ui.view===from;
+  ui.error=ui.info='';ui.busy='Foto wird geprüft …';render();
+  let open=null,err='',info='';
+  try{
+    const code=d?'':await findCode(await shrink(f,2400,.92));if(!still())return;
+    if(code){
+      const own=S.pantry.find(x=>x.code===code);
+      if(own){open=pdOf(own);info='Das Produkt hast du schon hinterlegt.'}
+      else{ui.busy='Produkt wird gesucht …';render();const P=await lookup(code);
+        if(P&&!P.bad)open=newPd({...P,kcal:de(Math.round(P.kcal)),p:de(P.p),c:de(P.c),f:de(P.f),open:false,src:'Per Barcode erkannt. Quelle: Open Food Facts'});
+        else{open=newPd({code,name:P?P.name:''});info='Den Barcode habe ich erkannt, aber die Nährwerte fehlen in der Datenbank. Fotografier die Nährwerttabelle oder trag die Werte ein.'}}
+    }else{
+      ui.busy='Nährwerte werden gelesen …';render();const x=await askGemini([{text:LABEL},imgPart(await shrink(f,1600,.88))],parseLabel);if(!still())return;
+      if(d){Object.assign(d,{...x,name:d.name||x.name})}else open=newPd(x);
+      info='Vergleich die gelesenen Werte bitte mit der Packung.';
+    }
+  }catch(e){err=e.message}
+  if(!still())return;
+  ui.busy=false;if(open){ui.pd=open;ui.view='produkt'}ui.error=err;ui.info=info;render();scrollTo(0,0);
+}
+function savePd(){
+  const d=ui.pd,num=x=>{const v=String(x).trim().replace(/\s*(g|ml|kcal)$/i,'').replace(',','.');return /^\d+(\.\d+)?$/.test(v)?Number(v):null};
+  const P={id:d.id||'h'+Date.now().toString(36),code:d.code||'',name:d.name.trim().slice(0,80),alias:d.alias.trim().slice(0,120),unit:d.unit,kcal:num(d.kcal),p:num(d.p),c:num(d.c),f:num(d.f),units:[],usual:d.usual.trim().slice(0,40),portion:d.portion||0,pack:d.pack||0};
+  if(!P.name)return'Gib dem Produkt einen Namen.';
+  if([P.kcal,P.p,P.c,P.f].includes(null))return'Es fehlen Nährwerte. Trag Kalorien, Protein, Kohlenhydrate und Fett pro 100 '+P.unit+' ein.';
+  if(P.kcal>950||P.p+P.c+P.f>105)return'Die Nährwerte sind zu hoch für 100 '+P.unit+'. Prüf sie bitte.';
+  for(const u of d.units){const n=u.n.trim(),g=num(u.g);if(!n&&!String(u.g).trim())continue;
+    const m=n.match(/^(\d+(?:[.,]\d+)?)\s*(.+)$/),k=m?zahlOf(m[1]):1,w=(m?m[2]:n).trim();
+    if(!w||!g||!k||/\s/.test(w))return'Schreib jedes Maß so: „1 Scoop“ und daneben die Menge, zum Beispiel 10.';
+    if(/^(g|gr|gramm|ml|milliliter|kg|kilo|l|liter)$/i.test(w))return'Gramm und Milliliter kennt die App schon, dafür brauchst du kein Maß.';
+    P.units.push({n:w,g:Math.round(g/k*100)/100})}
+  if(P.usual&&!amount(P.usual,P))return'Die übliche Menge verstehe ich nicht. Schreib zum Beispiel „30 '+P.unit+'“ oder nimm eins deiner Maße.';
+  const dup=S.pantry.find(Q=>Q.id!==P.id&&aliases(Q).some(a=>aliases(P).some(b=>gleich(a,b))));
+  if(dup)return'So heißt schon „'+dup.name+'“. Nimm einen anderen Namen bei „So nenne ich es“.';
+  const i=S.pantry.findIndex(x=>x.id===P.id);if(i>=0)S.pantry[i]=P;else S.pantry.push(P);
+  return'';
+}
 function render(){
-  const v={heute:vHeute,verlauf:vVerlauf,eintrag:vEintrag,gewicht:vGewicht,einstellungen:vEinst}[ui.view];
+  const v={heute:vHeute,verlauf:vVerlauf,eintrag:vEintrag,gewicht:vGewicht,einstellungen:vEinst,haushalt:vHaushalt,produkt:vProdukt}[ui.view];
   document.getElementById('app').innerHTML=v();
 }
 function go(view){stopRec();ui={...ui,view,error:'',info:'',busy:false};render();scrollTo(0,0)}
@@ -682,6 +810,14 @@ const newPass=()=>[...crypto.getRandomValues(new Uint8Array(18))].map(b=>b.toStr
 const A={
   go:d=>{if(d.v==='einstellungen'&&!S.backup.pass){S.backup.pass=newPass();save()}go(d.v)},
   theme:d=>{S.theme=d.t;save();applyTheme();document.querySelectorAll('[data-act=theme]').forEach(b=>{const on=b.dataset.t===d.t;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)})},
+  vegan:()=>{S.vegan=!S.vegan;save();document.querySelector('[data-act=vegan]').setAttribute('aria-checked',S.vegan);sync()},
+  openP:d=>{const P=S.pantry.find(x=>x.id===d.id);if(P){ui.pd=pdOf(P);go('produkt')}},
+  newP:()=>{ui.pd=newPd();go('produkt')},
+  openVals:()=>{ui.pd.open=true;render()},
+  unitP:d=>{ui.pd.unit=d.u;render()},
+  addU:()=>{ui.pd.units.push({n:'',g:''});render();document.getElementById('f-n'+(ui.pd.units.length-1)).focus()},
+  saveP:()=>{const e=savePd();if(e){ui.info='';ui.error=e;if(/Nährwerte|Namen\.$/.test(e))ui.pd.open=true;render();return scrollTo(0,0)}if(!save()){render();return scrollTo(0,0)}go('haushalt');sync()},
+  delP:()=>{const d=ui.pd;if(!d.sure){d.sure=true;return render()}S.pantry=S.pantry.filter(x=>x.id!==d.id);save();go('haushalt');sync()},
   tab:d=>{ui.tab=d.t;ui.error=ui.info='';render();scrollTo(0,0)},
   range:d=>{ui.range=+d.n;render()},
   day:d=>{ui.day=+d.n;ui.error='';render()},
@@ -696,20 +832,21 @@ const A={
     if(rec||D.talking){const p=finishRec();ui.busy='Wird in Text umgewandelt …';render();await p;if(ui.draft!==D||ui.view!=='eintrag')return;ui.busy=false;if(!D.text.trim())return render()}
     const cur=D.res||D.old,t=D.text.trim();ui.error='';
     if(!t&&(cur||D.prod||!D.send)){ui.error=D.prod?'Schreib kurz dazu, wie viel du gegessen hast.':cur?'Schreib kurz dazu, was nicht stimmt.':'Mach ein Foto oder beschreib kurz dein Essen.';return render()}
+    if(!cur&&!D.prod&&!D.send){const x=fromPantry(t);if(x){D.prod=asProd(x.P);D.said=t;D.text='';D.hint='';ui.info='';if(x.g){D.res=calc(D.prod,x.g);D.how=howText(x.P,x.how,x.g)}render();return scrollTo(0,0)}}
     const g=D.prod&&amount(t,D.prod);
-    if(g){if(g>5000){ui.error='Das wären über 5 kg. Prüf bitte die Menge.';return render()}D.res=calc(D.prod,g);D.said=t;D.text='';D.hint='';render();return scrollTo(0,0)}
+    if(g){if(g>5000){ui.error='Das wären über 5 kg. Prüf bitte die Menge.';return render()}D.res=calc(D.prod,g);D.how=howText(D.prod,t,g);D.said=t;D.text='';D.hint='';render();return scrollTo(0,0)}
     ui.busy=true;ui.info='';D.hint='';render();
-    const parts=[{text:PROMPT}];if(D.prod)parts.push({text:prodText(D.prod)});else if(D.send)parts.push(imgPart(D.send));
+    const L=S.pantry.slice(),parts=[...basis(),...(L.length?[{text:pantryText(L)}]:[])];if(D.prod)parts.push({text:prodText(D.prod)});else if(D.send)parts.push(imgPart(D.send));
     if(cur){const {name,kcal,p,c,f,items}=cur;
-      parts.push({text:'Ursprüngliche Beschreibung: '+(D.said||'keine')+'\nBisherige Schätzung: '+JSON.stringify({name,kcal,protein:p,kohlenhydrate:c,fett:f,zutaten:items})+'\nKorrektur der Person: '+t+'\nPasse die Schätzung an die Korrektur an. Was nicht betroffen ist, bleibt gleich.'})}
+      parts.push({text:'Ursprüngliche Beschreibung: '+(D.said||'keine')+'\nBisherige Schätzung: '+JSON.stringify({name,kcal,protein:p,kohlenhydrate:c,fett:f,zutaten:oldItems(items,L)})+'\nKorrektur der Person: '+t+'\nPasse die Schätzung an die Korrektur an. Was nicht betroffen ist, bleibt gleich.'})}
     else parts.push({text:'Beschreibung der Person: '+(t||'keine')});
-    let res,err='';try{res=await askGemini(parts)}catch(e){err=e.message}
+    let res,err='';try{res=await askGemini(parts,x=>parseEstimate(x,L))}catch(e){err=e.message}
     if(ui.draft!==D||ui.view!=='eintrag')return;
     ui.busy=false;
-    if(err)ui.error=err;else{D.res=res;D.said=[D.said,t].filter(Boolean).join(' / ').slice(-600);D.text=''}
+    if(err)ui.error=err;else{D.res=res;if(res.items.length>1)D.prod=null;D.said=[D.said,t].filter(Boolean).join(' / ').slice(-600);D.text=''}
     render();if(!err)scrollTo(0,0);
   },
-  amt:d=>{const D=ui.draft;stopRec();ui.error='';D.res=calc(D.prod,+d.g);D.said=fmt(+d.g)+' '+D.prod.unit;D.text='';D.hint='';render();scrollTo(0,0)},
+  amt:d=>{const D=ui.draft;stopRec();ui.error='';D.res=calc(D.prod,+d.g);D.how=howText(D.prod,d.w||'',+d.g).replace(/^ = /,'');D.said=d.w||fmt(+d.g)+' '+D.prod.unit;D.text='';D.hint='';render();scrollTo(0,0)},
   again:async()=>{const D=ui.draft;stopRec();ui.error='';ui.busy='Produkt wird gesucht …';render();await useCode(D);if(ui.draft!==D)return;ui.busy=false;render();scrollTo(0,0)},
   noCode:()=>{const D=ui.draft;stopRec();D.prod=null;D.res=null;D.lost='';D.code='';D.said='';ui.error=ui.info='';render();if(D.send)A.estimate()},
   accept:()=>{
@@ -744,8 +881,10 @@ const A={
   }
 };
 document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&!b.disabled)A[b.dataset.act](b.dataset)});
-document.addEventListener('input',e=>{if(e.target.id==='txt'&&ui.draft)ui.draft.text=e.target.value});
+document.addEventListener('input',e=>{if(e.target.id==='txt'&&ui.draft)ui.draft.text=e.target.value;
+  const k=e.target.dataset.f;if(k&&ui.pd){const m=k.match(/^([ng])(\d+)$/);if(m)ui.pd.units[m[2]][m[1]]=e.target.value;else ui.pd[k]=e.target.value}});
 async function usePhoto(f){
+  if(ui.view==='haushalt'||ui.view==='produkt')return pantryPhoto(f);
   const keep=ui.view==='eintrag'?ui.draft:draft(today(),'heute');
   if(ui.view!=='eintrag'){ui.draft=keep;go('eintrag')}
   if(rec)finishRec();ui.error=ui.info='';ui.busy='Foto wird geprüft …';keep.prod=null;keep.lost='';keep.res=null;render();
